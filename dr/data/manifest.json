@@ -1,20 +1,20 @@
 {
-  "export_timestamp": "2026-11-16T04:14:02.190812+00:00",
+  "export_timestamp": "2026-11-26T06:47:03.201698+00:00",
   "tables": {
     "daily_cost": {
       "file": "daily_cost.parquet",
-      "row_count": 30,
-      "size_bytes": 17092
+      "row_count": 40,
+      "size_bytes": 12725
     },
     "resource_inventory": {
       "file": "resource_inventory.parquet",
-      "row_count": 72,
-      "size_bytes": 10102
+      "row_count": 92,
+      "size_bytes": 6814
     },
     "__cdc_metadata": {
       "file": "__cdc_metadata.parquet",
       "row_count": 4,
-      "size_bytes": 672
+      "size_bytes": 645
     }
   }
 }
