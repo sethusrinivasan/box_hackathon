@@ -315,6 +315,44 @@ def test_render_includes_changes_column():
     assert "<span class='muted'>—</span>" in html
 
 
+def test_fetch_costs_cdc_fallback():
+    # Test that when Aurora connection fails, _fetch_costs seamlessly falls back to DuckDB CDC
+    mock_cdc_data = (
+        [
+            {
+                "date": "2026-11-22",
+                "application_name": "RealityChecker",
+                "gross_usd": 1.8992,
+                "net_usd": 0.0,
+                "currency": "USD",
+                "services": {"Amazon RDS": 1.58},
+                "applications": {"RealityChecker": 1.48},
+                "change_details": None,
+                "change_url": None,
+            }
+        ],
+        {
+            "plan_type": "FREE",
+            "credits_granted_usd": 200.0,
+            "credits_remaining_usd": 140.28,
+            "credits_consumed_usd": 58.58,
+            "credits_expiry": "2027-04-17",
+            "projection": {},
+        },
+        78,
+        {"RealityChecker": 46, "CloudFrugality": 5, "Observability-Demo": 27},
+    )
+
+    with patch("web._fetch_costs_from_aurora", side_effect=Exception("connection failed: PAM authentication failed")), \
+         patch("web._fetch_costs_from_cdc", return_value=mock_cdc_data) as mock_cdc:
+        data = web._fetch_costs()
+        assert mock_cdc.called
+        assert data["days_recorded"] == 1
+        assert data["window_gross_usd"] == 1.8992
+        assert data["resource_count"] == 78
+        assert data["resources_by_application"]["CloudFrugality"] == 5
+
+
 if __name__ == "__main__":
     test_latency_tracker_summary()
     print("PASS test_latency_tracker_summary")

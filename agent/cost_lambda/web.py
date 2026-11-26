@@ -27,6 +27,7 @@ import logging
 import os
 import select
 import time
+import urllib.request
 
 import boto3
 import certifi
@@ -256,13 +257,11 @@ def _sparkline_svg(
     )
 
 
-def _fetch_costs() -> dict:
-    cutoff = (dt.datetime.now(dt.timezone.utc).date() - dt.timedelta(days=DAYS)).isoformat()
+def _fetch_costs_from_aurora(cutoff: str, tracker: LatencyTracker) -> tuple[list[dict], dict, int, dict[str, int]]:
     rows = []
-    credit = {}          # latest-day credit snapshot
+    credit = {}
     resource_count = 0
     resources_by_app: dict[str, int] = {}
-    tracker = LatencyTracker()
     with _connect(tracker) as conn:
         with conn.cursor() as cur:
             query_sql = (
@@ -423,6 +422,142 @@ def _fetch_costs() -> dict:
         except Exception as exc:
             logger.debug("Warm baseline attempt probe skipped: %s", exc)
 
+    return rows, credit, resource_count, resources_by_app
+
+
+def _fetch_costs_from_cdc(cutoff: str, tracker: LatencyTracker) -> tuple[list[dict], dict, int, dict[str, int]]:
+    """Graceful fallback: execute analytical queries against the DuckDB Serverless CDC reader."""
+    cdc_base_url = (os.environ.get("CDC_READER_URL") or os.environ.get("DUCKDB_READER_URL") or DEFAULT_CDC_URL).strip()
+    query_url = cdc_base_url.rstrip("/") + "/api/query"
+    query_sql = (
+        "SELECT usage_date, gross_usd, net_usd, currency, "  # nosec B608
+        "       COALESCE(gross_services, services) as services, plan_type, "
+        "       credits_remaining_usd, credits_consumed_usd, "
+        "       credits_granted_usd, credits_expiry, projection, "
+        "       COALESCE(application_name, 'RealityChecker') as application_name, "
+        "       COALESCE(gross_applications, applications) as applications, "
+        "       change_details, change_url "
+        f"FROM daily_cost WHERE usage_date >= '{cutoff}' ORDER BY usage_date DESC;"  # nosec B608
+    )
+    if not query_url.startswith(("https://", "http://")):
+        raise ValueError(f"Invalid query URL scheme: {query_url}")
+
+    t0 = time.perf_counter()
+    req = urllib.request.Request(
+        query_url,
+        data=json.dumps({"query": query_sql}).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=10) as resp:  # nosec B310
+        body = json.loads(resp.read().decode("utf-8"))
+    query_ms = (time.perf_counter() - t0) * 1000
+    cdc_rows = body.get("results", [])
+    tracker.record(
+        "DuckDB Serverless Analytics (CDC Replica)",
+        "POST /api/query [CDC Read Replica Fallback]",
+        query_ms,
+        row_count=len(cdc_rows),
+    )
+
+    rows = []
+    credit = {}
+    for r in cdc_rows:
+        d = r.get("usage_date")
+        if hasattr(d, "isoformat"):
+            d = d.isoformat()
+        else:
+            d = str(d) if d else ""
+        gross = _f(r.get("gross_usd"))
+        net = _f(r.get("net_usd"))
+        cur_code = r.get("currency") or "USD"
+        services = r.get("services") or {}
+        if isinstance(services, str):
+            try:
+                services = json.loads(services)
+            except Exception:
+                services = {}
+        plan_type = r.get("plan_type")
+        rem = r.get("credits_remaining_usd")
+        cons = r.get("credits_consumed_usd")
+        granted = r.get("credits_granted_usd")
+        expiry = r.get("credits_expiry")
+        if hasattr(expiry, "isoformat"):
+            expiry = expiry.isoformat()
+        elif expiry:
+            expiry = str(expiry)
+        projection = r.get("projection") or {}
+        if isinstance(projection, str):
+            try:
+                projection = json.loads(projection)
+            except Exception:
+                projection = {}
+        app_name = r.get("application_name") or "RealityChecker"
+        app_costs = r.get("applications") or None
+        if isinstance(app_costs, str):
+            try:
+                app_costs = json.loads(app_costs)
+            except Exception:
+                app_costs = None
+        change_details = r.get("change_details")
+        change_url = r.get("change_url")
+        if not app_costs and gross > 0:
+            app_costs = {app_name: gross}
+
+        rows.append({
+            "date": d,
+            "application_name": app_name,
+            "gross_usd": gross,
+            "net_usd": net,
+            "currency": cur_code,
+            "services": services or {},
+            "applications": app_costs or {app_name: gross},
+            "change_details": change_details,
+            "change_url": change_url,
+        })
+        if not credit:
+            credit = {
+                "plan_type": plan_type,
+                "credits_granted_usd": _f(granted) if granted is not None else None,
+                "credits_remaining_usd": _f(rem) if rem is not None else None,
+                "credits_consumed_usd": _f(cons) if cons is not None else None,
+                "credits_expiry": expiry if expiry else None,
+                "projection": projection or {},
+            }
+
+    resources_by_app: dict[str, int] = {}
+    resource_count = 0
+    try:
+        t0_inv = time.perf_counter()
+        inv_sql = "SELECT COALESCE(application_name, 'RealityChecker') as application_name, count(*) as cnt FROM resource_inventory GROUP BY application_name;"
+        req_inv = urllib.request.Request(
+            query_url,
+            data=json.dumps({"query": inv_sql}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req_inv, timeout=10) as resp:  # nosec B310
+            inv_body = json.loads(resp.read().decode("utf-8"))
+        inv_ms = (time.perf_counter() - t0_inv) * 1000
+        for item in inv_body.get("results", []):
+            an = str(item.get("application_name") or "RealityChecker")
+            c = int(item.get("cnt") or 0)
+            resources_by_app[an] = c
+        resource_count = sum(resources_by_app.values())
+        tracker.record("DuckDB Serverless Analytics (CDC Replica)", "Query resource_inventory count (CDC)", inv_ms)
+    except Exception as exc:
+        logger.warning("Could not fetch inventory from CDC: %s", exc)
+
+    return rows, credit, resource_count, resources_by_app
+
+
+def _assemble_cost_response(
+    rows: list[dict],
+    credit: dict,
+    resource_count: int,
+    resources_by_app: dict[str, int],
+    tracker: LatencyTracker,
+) -> dict:
     window_gross = round(sum(r["gross_usd"] for r in rows), 4)
     window_net = round(sum(r["net_usd"] for r in rows), 4)
 
@@ -491,6 +626,22 @@ def _fetch_costs() -> dict:
         "top_services": top_services_data,
         "latency_breakdown": tracker.summary(),
     }
+
+
+def _fetch_costs() -> dict:
+    cutoff = (dt.datetime.now(dt.timezone.utc).date() - dt.timedelta(days=DAYS)).isoformat()
+    tracker = LatencyTracker()
+    try:
+        rows, credit, resource_count, resources_by_app = _fetch_costs_from_aurora(cutoff, tracker)
+    except Exception as exc:
+        logger.warning("Aurora connection failed: %s; attempting CDC fallback", exc)
+        try:
+            rows, credit, resource_count, resources_by_app = _fetch_costs_from_cdc(cutoff, tracker)
+        except Exception as cdc_exc:
+            logger.error("CDC fallback also failed: %s", cdc_exc)
+            raise exc
+
+    return _assemble_cost_response(rows, credit, resource_count, resources_by_app, tracker)
 
 
 def _json(status, body):

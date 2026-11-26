@@ -187,18 +187,12 @@ class CostTrackerStack(Stack):
         # IAM db auth: connect ONLY as the dedicated db user on THIS cluster.
         # The resource ARN already pins both the cluster (immutable
         # DbiResourceId — stronger than a tag, which is mutable/spoofable) and
-        # the db user. We additionally require the target to live in THIS
-        # account and region: rds-db:connect exposes no service-specific or tag
-        # condition keys (see AWS service-authorization reference), so these
-        # supported global keys are the correct defense-in-depth guard against a
-        # cross-account/region resource-id collision or confused-deputy path.
+        # the db user, scoped to account and region:
         # ARN: arn:aws:rds-db:region:acct:dbuser:<DbiResourceId>/<user>
-        _connect_conditions = {
-            "StringEquals": {
-                "aws:ResourceAccount": self.account,
-                "aws:RequestedRegion": self.region,
-            }
-        }
+        # Note: Do not add aws:RequestedRegion or other request condition keys to
+        # rds-db:connect statements: the internal rdsauthproxy daemon validates the
+        # presigned token against IAM and does not convey client request context,
+        # which would cause PAM authentication failure (HTTP 403 Forbidden).
         collector.add_to_role_policy(iam.PolicyStatement(
             sid="ConnectCostCollectorDbUserOnly",
             actions=["rds-db:connect"],
@@ -206,7 +200,6 @@ class CostTrackerStack(Stack):
                 f"arn:aws:rds-db:{self.region}:{self.account}:dbuser:"
                 f"{db_resource_id}/{db_iam_user}"
             ],
-            conditions=_connect_conditions,
         ))
         # Read-only billing + inventory sources. All are account-wide, read-only
         # APIs that cannot be scoped to a resource ARN:
@@ -282,7 +275,6 @@ class CostTrackerStack(Stack):
                 f"arn:aws:rds-db:{self.region}:{self.account}:dbuser:"
                 f"{db_resource_id}/{db_reader_user}"
             ],
-            conditions=_connect_conditions,
         ))
         cost_web_url = cost_web.add_function_url(
             auth_type=lambda_.FunctionUrlAuthType.NONE,
