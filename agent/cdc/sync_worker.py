@@ -452,9 +452,143 @@ class CdcSyncWorker:
         )
         return psycopg.connect(conninfo, autocommit=True)
 
+    def execute_direct_upsert(
+        self, snapshot: dict[str, Any], inventory: list[dict[str, Any]] | None = None
+    ) -> dict[str, Any]:
+        """Direct upsert of daily cost snapshot and resource inventory into DuckDB on S3."""
+        if not snapshot:
+            return {"ok": False, "error": "No snapshot provided"}
+
+        import json
+
+        # 1. Pull current DuckDB file from S3 if available
+        if self.s3_bucket:
+            self.storage.download_if_exists(
+                bucket=self.s3_bucket,
+                key=self.s3_key,
+                local_path=self.local_db_path,
+            )
+
+        applier = DuckDbApplier(self.local_db_path)
+        assert applier.conn is not None
+
+        day = snapshot["usage_date"]
+        # Delete existing row if present for idempotent upsert
+        applier.conn.execute('DELETE FROM "daily_cost" WHERE usage_date = ?', [day])
+
+        now_ts = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        services_json = json.dumps(snapshot.get("services", {}))
+        applications_json = json.dumps(
+            snapshot.get("applications", {"RealityChecker": snapshot.get("gross", 0.0)})
+        )
+        projection_json = json.dumps(snapshot.get("projection", {}))
+
+        applier.conn.execute(
+            """
+            INSERT INTO "daily_cost" (
+                usage_date, unblended_usd, blended_usd, net_usd, currency,
+                services, collected_at, gross_usd, credit_usd, gross_services,
+                plan_type, credits_granted_usd, credits_remaining_usd,
+                credits_consumed_usd, credits_expiry, projection,
+                application_name, applications, gross_applications,
+                change_details, change_url
+            ) VALUES (
+                ?, ?, ?, ?, ?,
+                ?, ?, ?, ?, ?,
+                ?, ?, ?,
+                ?, ?, ?,
+                ?, ?, ?,
+                ?, ?
+            )
+        """,
+            [
+                day,
+                snapshot.get("net", 0.0),
+                snapshot.get("net", 0.0),
+                snapshot.get("net", 0.0),
+                snapshot.get("currency", "USD"),
+                services_json,
+                now_ts,
+                snapshot.get("gross", 0.0),
+                snapshot.get("credit", 0.0),
+                services_json,
+                snapshot.get("plan_type", "FREE"),
+                snapshot.get("credits_granted", 200.0),
+                snapshot.get("credits_remaining", 0.0),
+                snapshot.get("credits_consumed", 0.0),
+                snapshot.get("credits_expiry", ""),
+                projection_json,
+                snapshot.get("application_name", "RealityChecker"),
+                applications_json,
+                applications_json,
+                snapshot.get("change_details"),
+                snapshot.get("change_url"),
+            ],
+        )
+
+        if inventory:
+            applier.conn.execute('DROP TABLE IF EXISTS "resource_inventory";')
+            applier.conn.execute(
+                """
+                CREATE TABLE "resource_inventory" (
+                    arn VARCHAR PRIMARY KEY,
+                    service VARCHAR,
+                    resource_type VARCHAR,
+                    region VARCHAR,
+                    application_name VARCHAR,
+                    environment VARCHAR,
+                    first_seen TIMESTAMP WITH TIME ZONE,
+                    last_seen TIMESTAMP WITH TIME ZONE,
+                    tags JSON
+                );
+            """
+            )
+            rows = []
+            now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+            for r in inventory:
+                rows.append((
+                    r["arn"],
+                    r.get("service", ""),
+                    r.get("resource_type", ""),
+                    r.get("region", "us-east-2"),
+                    r.get("application_name", "RealityChecker"),
+                    r.get("environment", "prod"),
+                    r.get("created_at") or now_iso,
+                    now_iso,
+                    json.dumps(r.get("tags", {})),
+                ))
+            applier.conn.executemany(
+                'INSERT INTO "resource_inventory" VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)', rows
+            )
+
+        applier.checkpoint()
+        applier.close()
+
+        etag = ""
+        if self.s3_bucket:
+            etag = self.storage.upload_file(
+                bucket=self.s3_bucket,
+                key=self.s3_key,
+                local_path=self.local_db_path,
+                storage_class=self.s3_storage_class,
+            )
+
+        return {"ok": True, "usage_date": day, "etag": etag}
+
 
 def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
-    """AWS Lambda entry point invoked via EventBridge Schedule."""
+    """AWS Lambda entry point invoked via EventBridge Schedule or direct collector dispatch."""
+    if isinstance(event, dict) and event.get("action") == "upsert_cost":
+        worker = CdcSyncWorker()
+        return worker.execute_direct_upsert(
+            snapshot=event.get("snapshot", {}),
+            inventory=event.get("inventory", []),
+        )
+
     force_reinit = event.get("force_reinit", False) if isinstance(event, dict) else False
     worker = CdcSyncWorker()
-    return worker.execute_sync(force_reinit=force_reinit)
+    try:
+        return worker.execute_sync(force_reinit=force_reinit)
+    except psycopg.OperationalError as exc:
+        logger.warning("Aurora database unavailable during scheduled CDC sync: %s", exc)
+        return {"ok": False, "skipped": True, "reason": str(exc)}

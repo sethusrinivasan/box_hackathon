@@ -224,6 +224,14 @@ class CostTrackerStack(Stack):
             ],
             resources=["*"],
         ))
+        collector.add_to_role_policy(iam.PolicyStatement(
+            sid="InvokeCdcSyncWorker",
+            actions=["lambda:InvokeFunction"],
+            resources=[
+                f"arn:aws:lambda:{self.region}:{self.account}:function:reality-check-cdc-sync-worker",
+                f"arn:aws:lambda:{self.region}:{self.account}:function:reality-check-cdc-sync-worker:*",
+            ],
+        ))
 
         # --- Public "Cloud cost" web view (separate Lambda + Function URL) --
         # Its own function so the offline contract-review demo keeps its

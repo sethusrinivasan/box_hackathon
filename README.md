@@ -11,6 +11,7 @@
 [![OWASP Top 10:2025](https://img.shields.io/badge/OWASP-Top%2010%3A2025-success.svg)](./docs/SECURITY.md)
 [![Python 3](https://img.shields.io/badge/python-3-blue.svg)](https://www.python.org/)
 [![Live demo](https://img.shields.io/badge/live%20demo-online-3fb950.svg)](https://2c5gs4u2lsxjzi66dbxbr7iuzu0xhila.lambda-url.us-east-2.on.aws/)
+[![Cloud Cost](https://img.shields.io/badge/cloud%20cost-live%20tracker-0969da.svg)](https://ya5ufkitx2trpenhiv2ovdyh2m0icdep.lambda-url.us-east-2.on.aws/)
 [![Presentation](https://img.shields.io/badge/presentation-deck-8b5cf6.svg)](https://sethusrinivasan.github.io/box_hackathon/)
 
 **Help sales teams identify risks before making commitments to customers.**
@@ -217,7 +218,8 @@ Five CDK stacks (`agent/infra/cdk`), all tuned for near-zero idle cost:
   access gateway (no VPC, no NAT), single writer, min 0 ACU (auto-pause). A
   Graviton collector Lambda (outside any VPC) reads Cost Explorer and writes to
   Aurora over **native PostgreSQL** using an **IAM auth token** — no stored
-  password, no Secrets Manager. Runs daily via EventBridge Scheduler.
+  password, no Secrets Manager. Runs daily via EventBridge Scheduler. Live public dashboard
+  available at [Cloud Cost Tracker](https://ya5ufkitx2trpenhiv2ovdyh2m0icdep.lambda-url.us-east-2.on.aws/).
 - **RealityCheckCdc** — serverless Aurora-to-DuckDB Change Data Capture (CDC) pipeline.
   Syncs daily cost and resource inventory data into single-file DuckDB instances
   in Amazon S3 with optimistic DynamoDB concurrency locks, sub-100ms analytical

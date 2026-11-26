@@ -5,7 +5,8 @@ A timed, second-by-second recording playbook for hackathon video submission and 
 > **Target Video Length:** 3 minutes (180 seconds)  
 > **Structure:** 45s Pitch (Slides 1–3) ➔ 90s Live Demo (AWS Lambda) ➔ 45s Outcomes & Roadmap (Slides 5–6)  
 > **Presenter Mode Deck:** [https://sethusrinivasan.github.io/box_hackathon/](https://sethusrinivasan.github.io/box_hackathon/)  
-> **Live Web Demo:** [https://2c5gs4u2lsxjzi66dbxbr7iuzu0xhila.lambda-url.us-east-2.on.aws/](https://2c5gs4u2lsxjzi66dbxbr7iuzu0xhila.lambda-url.us-east-2.on.aws/)
+> **Live Web Demo:** [https://2c5gs4u2lsxjzi66dbxbr7iuzu0xhila.lambda-url.us-east-2.on.aws/](https://2c5gs4u2lsxjzi66dbxbr7iuzu0xhila.lambda-url.us-east-2.on.aws/)  
+> **Live Cloud Cost Tracker:** [https://ya5ufkitx2trpenhiv2ovdyh2m0icdep.lambda-url.us-east-2.on.aws/](https://ya5ufkitx2trpenhiv2ovdyh2m0icdep.lambda-url.us-east-2.on.aws/)
 
 ---
 

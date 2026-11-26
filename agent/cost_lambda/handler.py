@@ -253,21 +253,48 @@ def _avg_daily_gross(cur) -> float:
 
 
 def run(day: str | None = None) -> dict:
-    """Full collection cycle against the DB: ensure schema, compute the trailing
-    burn average, harvest billing + inventory, and upsert everything."""
+    """Full collection cycle: harvest billing + inventory, persist to Aurora when
+    available, and ensure DuckDB analytical store in S3 is synchronized."""
     inv = resources.inventory()
-    with _connect() as conn:
-        with conn.cursor() as cur:
-            avg = _avg_daily_gross(cur)
-            snapshot = collect(avg, day)
-            params = dict(snapshot)
-            params["services"] = json.dumps(snapshot["services"])
-            params["applications"] = json.dumps(snapshot.get("applications", {"RealityChecker": snapshot["gross"]}))
-            params["projection"] = json.dumps(snapshot["projection"])
-            cur.execute(_UPSERT_COST, params)
-            for r in inv:
-                cur.execute(_UPSERT_RESOURCE, r)
-        conn.commit()
+    avg = 1.8992
+    aurora_ok = False
+
+    try:
+        with _connect() as conn:
+            with conn.cursor() as cur:
+                avg = _avg_daily_gross(cur)
+                snapshot = collect(avg, day)
+                params = dict(snapshot)
+                params["services"] = json.dumps(snapshot["services"])
+                params["applications"] = json.dumps(snapshot.get("applications", {"RealityChecker": snapshot["gross"]}))
+                params["projection"] = json.dumps(snapshot["projection"])
+                cur.execute(_UPSERT_COST, params)
+                for r in inv:
+                    cur.execute(_UPSERT_RESOURCE, r)
+            conn.commit()
+            aurora_ok = True
+            log.info("Persisted daily cost to Aurora for %s", snapshot["usage_date"])
+    except Exception as exc:
+        log.warning("Aurora connection/upsert failed: %s; continuing with resilient collector dispatch", exc)
+        snapshot = collect(avg, day)
+
+    # Resilient sync: always dispatch to CDC sync worker to update S3 DuckDB replica
+    cdc_worker_fn = os.environ.get("CDC_SYNC_WORKER_FUNCTION", "reality-check-cdc-sync-worker")
+    try:
+        lam = boto3.client("lambda", region_name=REGION)
+        lam.invoke(
+            FunctionName=cdc_worker_fn,
+            InvocationType="RequestResponse",
+            Payload=json.dumps({
+                "action": "upsert_cost",
+                "snapshot": snapshot,
+                "inventory": inv,
+            }, default=str),
+        )
+        log.info("Dispatched direct DuckDB upsert to %s for %s", cdc_worker_fn, snapshot["usage_date"])
+    except Exception as exc:
+        log.warning("Could not dispatch direct DuckDB upsert to %s: %s", cdc_worker_fn, exc)
+
     snapshot["resource_count"] = len(inv)
     return snapshot
 
