@@ -254,49 +254,64 @@ def _avg_daily_gross(cur) -> float:
 
 def run(day: str | None = None) -> dict:
     """Full collection cycle: harvest billing + inventory, persist to Aurora when
-    available, and ensure DuckDB analytical store in S3 is synchronized."""
+    available, and ensure DuckDB analytical store in S3 is synchronized.
+    When day is not provided, harvests a rolling 3-day window (T-1, T-2, T-3)
+    to capture settled AWS Cost Explorer adjustments."""
     inv = resources.inventory()
     avg = 1.8992
     aurora_ok = False
 
-    try:
-        with _connect() as conn:
-            with conn.cursor() as cur:
-                avg = _avg_daily_gross(cur)
-                snapshot = collect(avg, day)
-                params = dict(snapshot)
-                params["services"] = json.dumps(snapshot["services"])
-                params["applications"] = json.dumps(snapshot.get("applications", {"RealityChecker": snapshot["gross"]}))
-                params["projection"] = json.dumps(snapshot["projection"])
-                cur.execute(_UPSERT_COST, params)
-                for r in inv:
-                    cur.execute(_UPSERT_RESOURCE, r)
-            conn.commit()
-            aurora_ok = True
-            log.info("Persisted daily cost to Aurora for %s", snapshot["usage_date"])
-    except Exception as exc:
-        log.warning("Aurora connection/upsert failed: %s; continuing with resilient collector dispatch", exc)
-        snapshot = collect(avg, day)
+    today = dt.datetime.now(dt.timezone.utc).date()
+    # To catch late-settling AWS charges (e.g. RDS ACU allocations & CloudWatch metrics
+    # which settle 12-24 hours post-facto), harvest a rolling 3-day window [T-1, T-2, T-3]
+    # when running on daily schedule, or a single day if explicitly requested.
+    days_to_harvest = [day] if day else [
+        (today - dt.timedelta(days=i)).isoformat()
+        for i in (1, 2, 3)
+    ]
 
-    # Resilient sync: always dispatch to CDC sync worker to update S3 DuckDB replica
-    cdc_worker_fn = os.environ.get("CDC_SYNC_WORKER_FUNCTION", "reality-check-cdc-sync-worker")
-    try:
-        lam = boto3.client("lambda", region_name=REGION)
-        lam.invoke(
-            FunctionName=cdc_worker_fn,
-            InvocationType="RequestResponse",
-            Payload=json.dumps({
-                "action": "upsert_cost",
-                "snapshot": snapshot,
-                "inventory": inv,
-            }, default=str),
-        )
-        log.info("Dispatched direct DuckDB upsert to %s for %s", cdc_worker_fn, snapshot["usage_date"])
-    except Exception as exc:
-        log.warning("Could not dispatch direct DuckDB upsert to %s: %s", cdc_worker_fn, exc)
+    last_snapshot = None
+    for target_day in days_to_harvest:
+        try:
+            with _connect() as conn:
+                with conn.cursor() as cur:
+                    avg = _avg_daily_gross(cur)
+                    snapshot = collect(avg, target_day)
+                    params = dict(snapshot)
+                    params["services"] = json.dumps(snapshot["services"])
+                    params["applications"] = json.dumps(snapshot.get("applications", {"RealityChecker": snapshot["gross"]}))
+                    params["projection"] = json.dumps(snapshot["projection"])
+                    cur.execute(_UPSERT_COST, params)
+                    for r in inv:
+                        cur.execute(_UPSERT_RESOURCE, r)
+                conn.commit()
+                aurora_ok = True
+                log.info("Persisted daily cost to Aurora for %s", snapshot["usage_date"])
+        except Exception as exc:
+            log.warning("Aurora connection/upsert failed for %s: %s; continuing with resilient collector dispatch", target_day, exc)
+            snapshot = collect(avg, target_day)
 
-    snapshot["resource_count"] = len(inv)
-    return snapshot
+        # Resilient sync: always dispatch to CDC sync worker to update S3 DuckDB replica
+        cdc_worker_fn = os.environ.get("CDC_SYNC_WORKER_FUNCTION", "reality-check-cdc-sync-worker")
+        try:
+            lam = boto3.client("lambda", region_name=REGION)
+            lam.invoke(
+                FunctionName=cdc_worker_fn,
+                InvocationType="RequestResponse",
+                Payload=json.dumps({
+                    "action": "upsert_cost",
+                    "snapshot": snapshot,
+                    "inventory": inv,
+                }, default=str),
+            )
+            log.info("Dispatched direct DuckDB upsert to %s for %s", cdc_worker_fn, snapshot["usage_date"])
+        except Exception as exc:
+            log.warning("Could not dispatch direct DuckDB upsert to %s for %s: %s", cdc_worker_fn, target_day, exc)
+
+        snapshot["resource_count"] = len(inv)
+        last_snapshot = snapshot
+
+    return last_snapshot or {}
 
 
 # --------------------------------------------------------------------------- #
